@@ -1,11 +1,11 @@
 //! continuityd: perlindungan memory.low untuk app yang baru dipakai.
-//! Menunggu event perpindahan activity dari logcat (tanpa polling).
+//! App di layar dibaca dari cgroup kernel tiap 2 detik; tidak butuh logd.
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -13,6 +13,8 @@ const CGROOT: &str = "/sys/fs/cgroup";
 const CONF: &str = "/data/adb/app_continuity.conf";
 const STATUS: &str = "/data/adb/app_continuity.status";
 const MB: u64 = 1024 * 1024;
+const POLL: Duration = Duration::from_secs(2);
+const TOP: [&str; 2] = ["/dev/cpuset/top-app/cgroup.procs", "/dev/cpuctl/top-app/cgroup.procs"];
 
 struct Config {
     enabled: bool,
@@ -50,23 +52,32 @@ impl Config {
     }
 }
 
-/// "[0,com.app/.Main,..]" atau "[User=0,Component Name=com.app/.Main,..]"
-fn parse_event(line: &str) -> Option<(u32, &str)> {
-    let mut fields = line.trim().strip_prefix('[')?.split(',');
-    let user: u32 = fields.next()?.rsplit('=').next()?.parse().ok()?;
-    let pkg = fields.next()?.rsplit('=').next()?.split('/').next()?;
-    Some((user, pkg))
-}
-
-fn app_id(pkg: &str) -> Option<u32> {
-    let list = fs::read_to_string("/data/system/packages.list").ok()?;
-    list.lines().find_map(|line| {
-        let mut f = line.split_whitespace();
-        if f.next()? != pkg {
-            return None;
-        }
-        f.next()?.parse().ok()
-    })
+/// App yang sedang di layar: anggota grup top-app dengan oom_score_adj 0
+fn top_apps() -> Vec<(String, u32)> {
+    let procs = fs::read_to_string(TOP[0])
+        .or_else(|_| fs::read_to_string(TOP[1]))
+        .unwrap_or_default();
+    let mut apps: Vec<(String, u32)> = procs
+        .lines()
+        .filter_map(|pid| {
+            let dir = format!("/proc/{pid}");
+            let adj = fs::read_to_string(format!("{dir}/oom_score_adj")).ok()?;
+            if adj.trim() != "0" {
+                return None; // keyboard, SystemUI, dll.
+            }
+            let uid = fs::metadata(&dir).ok()?.uid();
+            // hanya uid aplikasi: uid sistem dan renderer terisolasi (99xxx) dilewati
+            if !(10_000..20_000).contains(&(uid % 100_000)) {
+                return None;
+            }
+            let cmd = fs::read_to_string(format!("{dir}/cmdline")).ok()?;
+            let pkg = cmd.split(|c: char| c == '\0' || c == ':').next()?.to_string();
+            Some((pkg, uid))
+        })
+        .collect();
+    apps.sort_by_key(|a| a.1);
+    apps.dedup_by_key(|a| a.1);
+    apps
 }
 
 fn uid_dir(uid: u32) -> Option<PathBuf> {
@@ -184,9 +195,15 @@ fn report(moddir: &Path, line: &str, detail: &str) {
     }
 }
 
-fn handle(moddir: &Path, user: u32, pkg: &str, recent: &mut VecDeque<(String, u32)>, applied: &mut Vec<PathBuf>) {
-    let cfg = Config::load(); // dibaca tiap event: perubahan berlaku tanpa reboot
-    if !cfg.enabled || moddir.join("disable").exists() || moddir.join("remove").exists() {
+fn update(
+    moddir: &Path,
+    on: bool,
+    cfg: &Config,
+    top: Vec<(String, u32)>,
+    recent: &mut VecDeque<(String, u32)>,
+    applied: &mut Vec<PathBuf>,
+) {
+    if !on {
         if !applied.is_empty() {
             reset();
             applied.clear();
@@ -194,16 +211,14 @@ fn handle(moddir: &Path, user: u32, pkg: &str, recent: &mut VecDeque<(String, u3
         report(moddir, "[Disabled] dimatikan", "");
         return;
     }
-    if !cfg.ignored(pkg) {
-        // uid sistem (< 10000) dilewati
-        if let Some(id) = app_id(pkg).filter(|id| *id >= 10_000) {
-            let uid = user * 100_000 + id;
+    for (pkg, uid) in top {
+        if !cfg.ignored(&pkg) {
             recent.retain(|(_, u)| *u != uid);
-            recent.push_front((pkg.to_string(), uid));
-            recent.truncate(16);
+            recent.push_front((pkg, uid));
         }
     }
-    let (line, detail) = apply(&cfg, recent, applied);
+    recent.truncate(16);
+    let (line, detail) = apply(cfg, recent, applied);
     report(moddir, &line, &detail);
 }
 
@@ -220,31 +235,26 @@ fn main() {
         report(&moddir, "[Unavailable] cgroup v2 memory tidak tersedia", "");
         return;
     }
+    if !TOP.iter().any(|p| Path::new(p).exists()) {
+        report(&moddir, "[Unavailable] grup top-app tidak ada", "");
+        return;
+    }
     reset();
     report(&moddir, "[Waiting] menunggu perpindahan app", "");
 
     let mut recent: VecDeque<(String, u32)> = VecDeque::new();
     let mut applied = Vec::new();
+    let mut seen = String::new();
     loop {
-        let child = Command::new("/system/bin/logcat")
-            .args(["-b", "events", "-v", "raw", "-T", "1", "-s", "wm_set_resumed_activity"])
-            .stdout(Stdio::piped())
-            .spawn();
-        match child {
-            Ok(mut child) => {
-                if let Some(out) = child.stdout.take() {
-                    // tidur di sini sampai ada event
-                    for line in BufReader::new(out).lines().map_while(Result::ok) {
-                        let Some((user, pkg)) = parse_event(&line) else { continue };
-                        handle(&moddir, user, pkg, &mut recent, &mut applied);
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                report(&moddir, "[Error] logcat berhenti, mencoba lagi", "");
-            }
-            Err(e) => report(&moddir, &format!("[Error] logcat gagal dijalankan: {e}"), ""),
+        let cfg = Config::load();
+        let on = cfg.enabled && !moddir.join("disable").exists() && !moddir.join("remove").exists();
+        let top = top_apps();
+        // hanya menulis kalau app di layar atau pengaturan berubah
+        let now = format!("{on} {} {} {} {top:?}", cfg.budget_mb, cfg.keep, cfg.ignore);
+        if now != seen {
+            seen = now;
+            update(&moddir, on, &cfg, top, &mut recent, &mut applied);
         }
-        sleep(Duration::from_secs(10));
+        sleep(POLL); // tidak membangunkan HP yang sedang suspend
     }
 }
