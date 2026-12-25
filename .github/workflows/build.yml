@@ -1,0 +1,99 @@
+name: build-module
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Kompilasi untuk Android arm64
+        run: |
+          rustup target add aarch64-linux-android
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          cargo build --release --target aarch64-linux-android
+
+      - name: Rakit module
+        run: |
+          mkdir -p module/bin module/META-INF/com/google/android
+          cp target/aarch64-linux-android/release/continuityd module/bin/
+
+          cat > module/module.prop <<'EOF'
+          id=app_continuity
+          name=App Continuity
+          version=v0.1.${{ github.run_number }}
+          versionCode=${{ github.run_number }}
+          author=local
+          description=[Waiting] belum berjalan
+          EOF
+
+          cat > module/customize.sh <<'EOF'
+          [ "$ARCH" = arm64 ] || abort "! Hanya untuk arm64"
+          set_perm "$MODPATH/bin/continuityd" 0 0 0755
+          CONF=/data/adb/app_continuity.conf
+          if [ ! -f "$CONF" ]; then
+          cat > "$CONF" <<CFG
+          # budget_mb: 16-1024 (kelipatan 16), keep: 1-8 app
+          enabled=1
+          budget_mb=256
+          keep=4
+          ignore=com.android.systemui,com.android.launcher3,com.google.android.apps.nexuslauncher
+          CFG
+          fi
+          grep -qw memory /sys/fs/cgroup/cgroup.controllers || ui_print "! cgroup v2 memory tidak terdeteksi"
+          EOF
+
+          cat > module/service.sh <<'EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+          "$MODDIR/bin/continuityd" "$MODDIR" >/dev/null 2>&1 &
+          EOF
+
+          cat > module/action.sh <<'EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          CONF=/data/adb/app_continuity.conf
+          echo "Status sebelumnya:"
+          cat /data/adb/app_continuity.status 2>/dev/null
+          echo
+          if grep -q '^enabled=0' "$CONF"; then
+            sed -i 's/^enabled=.*/enabled=1/' "$CONF"
+            echo "Diaktifkan. Berlaku pada perpindahan app berikutnya."
+          else
+            sed -i 's/^enabled=.*/enabled=0/' "$CONF"
+            "$MODDIR/bin/continuityd" reset
+            echo "Dimatikan. memory.low kembali 0."
+          fi
+          EOF
+
+          cat > module/uninstall.sh <<'EOF'
+          #!/system/bin/sh
+          rm -f /data/adb/app_continuity.conf /data/adb/app_continuity.status
+          EOF
+
+          # hanya dipakai Magisk; KernelSU dan APatch mengabaikannya
+          cat > module/META-INF/com/google/android/update-binary <<'EOF'
+          #!/sbin/sh
+          umask 022
+          ui_print() { echo "$1"; }
+          OUTFD=$2
+          ZIPFILE=$3
+          [ -f /data/adb/magisk/util_functions.sh ] || { ui_print "! Install lewat aplikasi root manager"; exit 1; }
+          . /data/adb/magisk/util_functions.sh
+          install_module
+          exit 0
+          EOF
+          echo '#MAGISK' > module/META-INF/com/google/android/updater-script
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-continuity-module
+          path: module/
+          if-no-files-found: error
