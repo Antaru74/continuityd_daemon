@@ -1,4 +1,4 @@
-//! continuityd + Lipton (port userspace dari lipton core, FrameGuard, Predict).
+//! antaru_boost + Lipton (port userspace dari lipton core, FrameGuard, Predict).
 //!
 //! - Continuity: perlindungan memory.low untuk app yang baru dipakai.
 //! - FrameGuard: saat CPU berebut, naikkan cpu.uclamp.min app di layar secara singkat.
@@ -7,7 +7,7 @@
 //!
 //! Satu thread yang tidur di poll(): bangun oleh PSI, inotify, atau tick 2 detik.
 //!
-//! Kunci app_continuity.conf (bawaan):
+//! Kunci antaru_boost.conf (bawaan):
 //!   enabled=1 continuity=1 budget_mb=256 keep=4 ignore=...
 //!   frameguard=1 target_percent=30 (10-60) hold_ms=600 (200-2000)
 //!   predict=0 readahead_mb=32 (4-128)
@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const CGROOT: &str = "/sys/fs/cgroup";
-const CONF: &str = "/data/adb/app_continuity.conf";
-const STATUS: &str = "/data/adb/app_continuity.status";
+const CONF: &str = "/data/adb/antaru_boost.conf";
+const STATUS: &str = "/data/adb/antaru_boost.status";
 // /dev adalah tmpfs: tidak mengikis flash, dan bersih saat reboot
 const FG_STATE: &str = "/dev/lipton_fg.state";
 const BUDGET: &str = "/dev/lipton_predict.budget";
@@ -536,7 +536,7 @@ fn main() {
         recover();
         return;
     }
-    let moddir = PathBuf::from(if arg.is_empty() { "/data/adb/modules/app_continuity" } else { arg.as_str() });
+    let moddir = PathBuf::from(if arg.is_empty() { "/data/adb/modules/antaru_boost" } else { arg.as_str() });
 
     // Continuity yang tidak tersedia tidak lagi mematikan fitur lain
     let controllers = fs::read_to_string(format!("{CGROOT}/cgroup.controllers")).unwrap_or_default();
