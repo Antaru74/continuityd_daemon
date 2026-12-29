@@ -14,7 +14,14 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Kompilasi untuk Android arm64
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+          CARGO_PROFILE_RELEASE_LTO: "true"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+          CARGO_PROFILE_RELEASE_PANIC: abort
+          CARGO_PROFILE_RELEASE_STRIP: "true"
         run: |
+          rustup update stable
           rustup target add aarch64-linux-android
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
           cargo build --release --target aarch64-linux-android
@@ -27,7 +34,7 @@ jobs:
           cat > module/module.prop <<'EOF'
           id=antaru_boost
           name=Antaru_boost
-          version=v0.1.${{ github.run_number }}
+          version=v0.2.${{ github.run_number }}
           versionCode=${{ github.run_number }}
           author=local
           description=[Waiting] belum berjalan
@@ -40,19 +47,32 @@ jobs:
           if [ ! -f "$CONF" ]; then
           cat > "$CONF" <<CFG
           # budget_mb: 16-1024 (kelipatan 16), keep: 1-8 app
+          # target_percent: 10-60, hold_ms: 200-2000, touch_hold_ms: 200-2000
+          # readahead_mb: 4-128
           enabled=1
+          continuity=1
           budget_mb=256
           keep=4
           ignore=com.android.systemui,com.android.launcher3,com.google.android.apps.nexuslauncher
+          frameguard=1
+          target_percent=40
+          hold_ms=800
+          touch=1
+          touch_hold_ms=700
+          predict=0
+          readahead_mb=32
           CFG
           fi
-          grep -qw memory /sys/fs/cgroup/cgroup.controllers || ui_print "! cgroup v2 memory tidak terdeteksi"
+          grep -qw memory /sys/fs/cgroup/cgroup.controllers || ui_print "! cgroup v2 memory tidak terdeteksi (Continuity mati)"
+          [ -e /proc/pressure/cpu ] || ui_print "! PSI tidak tersedia (FrameGuard mati)"
+          [ -e /dev/cpuctl/top-app/cpu.uclamp.min ] || [ -e /sys/fs/cgroup/top-app/cpu.uclamp.min ] || ui_print "! cpu.uclamp.min tidak ada (FrameGuard mati)"
           EOF
 
           cat > module/service.sh <<'EOF'
           #!/system/bin/sh
           MODDIR=${0%/*}
-          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
+          pidof antaru_boost >/dev/null 2>&1 && exit 0
           "$MODDIR/bin/antaru_boost" "$MODDIR" >/dev/null 2>&1 &
           EOF
 
@@ -61,13 +81,14 @@ jobs:
           MODDIR=${0%/*}
           CONF=/data/adb/antaru_boost.conf
           echo "Status sebelumnya:"
-          cat /data/adb/antaru_boost.status 2>/dev/null
+          cat /dev/antaru_boost.status 2>/dev/null
           echo
           if grep -q '^enabled=0' "$CONF"; then
             sed -i 's/^enabled=.*/enabled=1/' "$CONF"
-            echo "Diaktifkan. Berlaku pada perpindahan app berikutnya."
+            echo "Diaktifkan. Berlaku segera."
           else
             sed -i 's/^enabled=.*/enabled=0/' "$CONF"
+            sleep 1
             "$MODDIR/bin/antaru_boost" reset
             echo "Dimatikan. memory.low kembali 0."
           fi
@@ -75,7 +96,7 @@ jobs:
 
           cat > module/uninstall.sh <<'EOF'
           #!/system/bin/sh
-          rm -f /data/adb/antaru_boost.conf /data/adb/antaru_boost.status
+          rm -f /data/adb/antaru_boost.conf /data/adb/antaru_boost.status /dev/antaru_boost.status
           EOF
 
           # hanya dipakai Magisk; KernelSU dan APatch mengabaikannya
@@ -91,6 +112,8 @@ jobs:
           exit 0
           EOF
           echo '#MAGISK' > module/META-INF/com/google/android/updater-script
+
+          chmod 0755 module/*.sh module/bin/antaru_boost
 
       - uses: actions/upload-artifact@v7
         with:
