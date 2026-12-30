@@ -14,14 +14,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Kompilasi untuk Android arm64
-        env:
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
-          CARGO_PROFILE_RELEASE_LTO: "true"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
-          CARGO_PROFILE_RELEASE_PANIC: abort
-          CARGO_PROFILE_RELEASE_STRIP: "true"
         run: |
-          rustup update stable
           rustup target add aarch64-linux-android
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
           cargo build --release --target aarch64-linux-android
@@ -34,138 +27,49 @@ jobs:
           cat > module/module.prop <<'EOF'
           id=antaru_boost
           name=Antaru_boost
-          version=v0.2.${{ github.run_number }}
+          version=v0.3.${{ github.run_number }}
           versionCode=${{ github.run_number }}
           author=local
           description=[Waiting] belum berjalan
           EOF
 
-          cat > module/bin/antaru_agent.sh <<'EOF'
-          #!/system/bin/sh
-          # Agen Launch untuk Predict: membaca /dev/lipton_predict.budget,
-          # menulis heartbeat dan keadaan ke /dev/lipton_predict.activity
-          export PATH=/system/bin:/system/xbin
-          BUDGET=/dev/lipton_predict.budget
-          ACT=/dev/lipton_predict.activity
-          CONF=/data/adb/antaru_boost.conf
-          LOG=/data/adb/antaru_agent.transitions
-          EXTRA="com.google.android.inputmethod.latin android"
-          CHUNK=8
-          prev=""; last_pf=""; last_pf_t=0; st=learning
-          renice -n 10 -p $$ >/dev/null 2>&1
-          touch "$LOG"
-
-          load_ignore() {
-            IGNORE=" $(sed -n 's/^ignore=//p' "$CONF" 2>/dev/null | tr ',' ' ') $EXTRA "
-          }
-
-          # app di layar: anggota top-app, oom_score_adj 0, uid aplikasi 10000-19999
-          fg() {
-            for pid in $(cat /dev/cpuset/top-app/cgroup.procs 2>/dev/null || cat /dev/cpuctl/top-app/cgroup.procs 2>/dev/null); do
-              [ "$(cat /proc/$pid/oom_score_adj 2>/dev/null)" = "0" ] || continue
-              uid=$(stat -c %u /proc/$pid 2>/dev/null) || continue
-              a=$((uid % 100000))
-              [ "$a" -ge 10000 ] && [ "$a" -lt 20000 ] || continue
-              p=$(tr '\0' '\n' < /proc/$pid/cmdline 2>/dev/null | head -n1)
-              p=${p%%:*}
-              [ -n "$p" ] && { echo "$p"; return; }
-            done
-          }
-
-          allowed() {
-            [ "$(sed -n 's/^allowed=//p' $BUDGET 2>/dev/null)" = "1" ]
-          }
-
-          # return 0 = selesai atau tidak ada yang dibaca, 1 = dibatasi budget
-          prefetch() {
-            pkg="$1"
-            allowed || return 1
-            max=$(sed -n 's/^max_read_mb=//p' $BUDGET 2>/dev/null)
-            [ -n "$max" ] || max=32
-            base=$(pm path "$pkg" 2>/dev/null | head -n1 | sed 's/^package://')
-            [ -n "$base" ] || return 0
-            dir=$(dirname "$base")
-            echo prefetching > $ACT
-            left=$max
-            for f in $(find "$dir/oat" -type f \( -name '*.odex' -o -name '*.vdex' -o -name '*.art' \) 2>/dev/null) "$base"; do
-              [ "$left" -gt 0 ] || break
-              sz=$(( ($(stat -c %s "$f") + 1048575) / 1048576 ))
-              n=$sz; [ "$n" -gt "$left" ] && n=$left
-              off=0
-              while [ "$off" -lt "$n" ]; do
-                c=$((n - off)); [ "$c" -gt "$CHUNK" ] && c=$CHUNK
-                dd if="$f" of=/dev/null bs=1M skip="$off" count="$c" 2>/dev/null
-                off=$((off + c)); left=$((left - c))
-                allowed || return 1
-              done
-            done
-            return 0
-          }
-
-          while true; do
-            if [ ! -e "$BUDGET" ]; then
-              sleep 5
-              continue
-            fi
-            echo "$st" > $ACT
-            cur=$(fg)
-            if [ -n "$cur" ] && [ "$cur" != "$prev" ]; then
-              load_ignore
-              case "$IGNORE" in *" $cur "*) ;; *)
-                [ -n "$prev" ] && echo "$prev $cur" >> "$LOG"
-                next=$(awk -v c="$cur" '$1==c{n[$2]++} END{m=0;for(k in n)if(n[k]>m){m=n[k];b=k} if(m>=2)print b}' "$LOG")
-                now=$(date +%s)
-                if [ -z "$next" ]; then
-                  st=learning
-                elif [ "$next" != "$last_pf" ] || [ $((now - last_pf_t)) -gt 60 ]; then
-                  if prefetch "$next"; then st=idle; else st=limited; fi
-                  last_pf="$next"; last_pf_t=$now
-                fi
-                prev="$cur"
-              ;; esac
-              [ "$(wc -l < "$LOG")" -gt 500 ] && tail -n 300 "$LOG" > "$LOG.t" && mv "$LOG.t" "$LOG"
-            fi
-            sleep 2
-          done
-          EOF
-
           cat > module/customize.sh <<'EOF'
           [ "$ARCH" = arm64 ] || abort "! Hanya untuk arm64"
           set_perm "$MODPATH/bin/antaru_boost" 0 0 0755
-          set_perm "$MODPATH/bin/antaru_agent.sh" 0 0 0755
           CONF=/data/adb/antaru_boost.conf
-          if [ ! -f "$CONF" ]; then
+          # profil rekomendasi diterapkan sekali; suntinganmu setelahnya dipertahankan
+          if ! grep -q '^# profil=2' "$CONF" 2>/dev/null; then
+          [ -f "$CONF" ] && cp "$CONF" "$CONF.bak" && ui_print "- Pengaturan lama disimpan di $CONF.bak"
           cat > "$CONF" <<CFG
-          # budget_mb: 16-1024 (kelipatan 16), keep: 1-8 app
-          # target_percent: 10-60, hold_ms: 200-2000, touch_hold_ms: 200-2000
-          # readahead_mb: 4-128
+          # profil=2
+          # enabled: saklar utama. continuity, frameguard, predict: 0/1
+          # budget_mb: 16-1024, keep: 1-8, readahead_mb: 16-512
+          # target_percent: 10-60, hold_ms: 200-1500
+          # launch_percent: 0-70 (0=mati), launch_ms: 300-1500, duty_percent: 5-50
           enabled=1
           continuity=1
           budget_mb=256
           keep=4
-          ignore=com.android.systemui,com.android.launcher3,com.google.android.apps.nexuslauncher
+          ignore=com.android.systemui,com.miui.home,com.mi.android.globallauncher,com.android.launcher3,com.google.android.apps.nexuslauncher
           frameguard=1
-          target_percent=40
-          hold_ms=800
-          touch=1
-          touch_hold_ms=700
+          target_percent=30
+          hold_ms=600
+          launch_percent=50
+          launch_ms=1000
+          duty_percent=20
           predict=1
           readahead_mb=128
           CFG
-          else
-          sed -i 's/^predict=.*/predict=1/;s/^readahead_mb=.*/readahead_mb=128/' "$CONF"
           fi
-          grep -qw memory /sys/fs/cgroup/cgroup.controllers || ui_print "! cgroup v2 memory tidak terdeteksi (Continuity mati)"
-          [ -e /proc/pressure/cpu ] || ui_print "! PSI tidak tersedia (FrameGuard mati)"
-          [ -e /dev/cpuctl/top-app/cpu.uclamp.min ] || [ -e /sys/fs/cgroup/top-app/cpu.uclamp.min ] || ui_print "! cpu.uclamp.min tidak ada (FrameGuard mati)"
+          grep -qw memory /sys/fs/cgroup/cgroup.controllers || ui_print "! cgroup v2 memory tidak ada: continuity tidak tersedia"
+          [ -e /proc/pressure/cpu ] && [ -e /dev/cpuctl/top-app/cpu.uclamp.min ] || ui_print "! PSI/uclamp tidak ada: FrameGuard tidak tersedia"
           EOF
 
           cat > module/service.sh <<'EOF'
           #!/system/bin/sh
           MODDIR=${0%/*}
-          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 2; done
-          pidof antaru_boost >/dev/null 2>&1 || "$MODDIR/bin/antaru_boost" "$MODDIR" >/dev/null 2>&1 &
-          pgrep -f antaru_agent.sh >/dev/null 2>&1 || nohup "$MODDIR/bin/antaru_agent.sh" >/dev/null 2>&1 &
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+          "$MODDIR/bin/antaru_boost" "$MODDIR" >/dev/null 2>&1 &
           EOF
 
           cat > module/action.sh <<'EOF'
@@ -173,27 +77,21 @@ jobs:
           MODDIR=${0%/*}
           CONF=/data/adb/antaru_boost.conf
           echo "Status sebelumnya:"
-          cat /dev/antaru_boost.status 2>/dev/null
+          cat /data/adb/antaru_boost.status 2>/dev/null
           echo
           if grep -q '^enabled=0' "$CONF"; then
             sed -i 's/^enabled=.*/enabled=1/' "$CONF"
-            pgrep -f antaru_agent.sh >/dev/null 2>&1 || nohup "$MODDIR/bin/antaru_agent.sh" >/dev/null 2>&1 &
-            echo "Diaktifkan. Berlaku segera."
+            echo "Diaktifkan. Berlaku dalam beberapa detik."
           else
             sed -i 's/^enabled=.*/enabled=0/' "$CONF"
-            pkill -f antaru_agent.sh
-            sleep 1
             "$MODDIR/bin/antaru_boost" reset
-            echo "Dimatikan. memory.low kembali 0."
+            echo "Dimatikan. memory.low dan uclamp dikembalikan."
           fi
           EOF
 
           cat > module/uninstall.sh <<'EOF'
           #!/system/bin/sh
-          pkill -f antaru_agent.sh
-          rm -f /data/adb/antaru_boost.conf /data/adb/antaru_boost.status /dev/antaru_boost.status
-          rm -f /data/adb/antaru_agent.transitions /data/adb/antaru_agent.transitions.t
-          rm -f /dev/lipton_predict.activity
+          rm -f /data/adb/antaru_boost.conf /data/adb/antaru_boost.conf.bak /data/adb/antaru_boost.status /data/adb/antaru_boost.model /data/adb/antaru_boost.model.tmp
           EOF
 
           # hanya dipakai Magisk; KernelSU dan APatch mengabaikannya
@@ -210,19 +108,8 @@ jobs:
           EOF
           echo '#MAGISK' > module/META-INF/com/google/android/updater-script
 
-          # cek sintaks semua skrip sebelum dikemas
-          for f in module/*.sh module/bin/antaru_agent.sh; do sh -n "$f"; done
-
-          chmod 0755 module/*.sh module/bin/antaru_boost module/bin/antaru_agent.sh
-
-      - name: Buat zip
-        run: |
-          cd module
-          zip -r9 ../antaru_boost.zip .
-          unzip -t ../antaru_boost.zip
-
       - uses: actions/upload-artifact@v7
         with:
-          path: antaru_boost.zip
-          archive: false
+          name: antaru-boost-module
+          path: module/
           if-no-files-found: error
