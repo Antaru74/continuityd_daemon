@@ -1,92 +1,76 @@
-//! antaru_boost + Lipton (port userspace dari lipton core, FrameGuard, Predict).
+//! antaru_boost: Continuity + Lipton (FrameGuard dan Predict) dalam satu thread.
 //!
-//! - Continuity: perlindungan memory.low untuk app yang baru dipakai.
-//! - FrameGuard: saat CPU berebut, atau jari menyentuh/mengangkat dari layar,
-//!   naikkan cpu.uclamp.min app di layar secara singkat. Timpaan Power HAL selama
-//!   pulsa langsung dibalas; thermal tidak disentuh.
-//! - Predict: izin dan anggaran prefetch untuk agen Launch.
+//! - Continuity: memory.low untuk app yang baru dipakai.
+//! - FrameGuard: dorongan cpu.uclamp.min singkat saat app berganti atau CPU berebut,
+//!   dibatasi jatah waktu (duty_percent) supaya tidak boost terus-menerus.
+//! - Predict: mempelajari urutan app, lalu memuat berkas app berikutnya ke page cache
+//!   saat sistem tenang.
 //!
-//! Satu thread yang tidur di poll(): bangun oleh PSI, input sentuh, inotify, atau tick
-//! (2 detik saat aktif, 30 detik saat semua fitur mati).
+//! Tidur di poll(); bangun oleh PSI, inotify, atau tenggat. Layar mati = diam.
 //!
 //! Kunci antaru_boost.conf (bawaan):
 //!   enabled=1 continuity=1 budget_mb=256 keep=4 ignore=...
-//!   frameguard=1 target_percent=40 (10-60) hold_ms=800 (200-2000)
-//!   touch=1 touch_hold_ms=700 (200-2000)
-//!   predict=0 readahead_mb=32 (4-128)
+//!   frameguard=1 target_percent=30 (10-60) hold_ms=600 (200-1500)
+//!   launch_percent=50 (0-70, 0=mati) launch_ms=1000 (300-1500) duty_percent=20 (5-50)
+//!   predict=1 readahead_mb=256 (16-512)
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, CString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const CGROOT: &str = "/sys/fs/cgroup";
-const CONF_DIR: &str = "/data/adb";
 const CONF: &str = "/data/adb/antaru_boost.conf";
-// /dev adalah tmpfs: tidak mengikis flash, dan bersih saat reboot
-const STATUS: &str = "/dev/antaru_boost.status";
-const FG_STATE: &str = "/dev/lipton_fg.state";
-const BUDGET: &str = "/dev/lipton_predict.budget";
-const ACTIVITY: &str = "/dev/lipton_predict.activity";
+const STATUS: &str = "/data/adb/antaru_boost.status";
+const MODEL: &str = "/data/adb/antaru_boost.model";
+const MODEL_TMP: &str = "/data/adb/antaru_boost.model.tmp";
+const FG_STATE: &str = "/dev/lipton_fg.state"; // tmpfs: bersih saat reboot
 const MB: u64 = 1024 * 1024;
-const TICK: Duration = Duration::from_secs(2);
-const TICK_IDLE: Duration = Duration::from_secs(30);
-const TOUCH_RESCAN: Duration = Duration::from_secs(30);
-const MAX_PULSE: Duration = Duration::from_secs(2); // batas keras satu pulsa
-const COOLDOWN: Duration = Duration::from_secs(1); // jeda setelah kena batas keras
+
+const MAX_PULSE: Duration = Duration::from_millis(1500);
+const COOLDOWN: Duration = Duration::from_secs(1);
+const CREDIT_MAX: Duration = Duration::from_secs(4); // tabungan boost
+const CREDIT_MIN: Duration = Duration::from_millis(200);
+const SCAN_GAP: Duration = Duration::from_millis(150);
 const MEM_LINGER: Duration = Duration::from_millis(1600);
 const IO_LINGER: Duration = Duration::from_millis(1200);
-const AGENT_TTL: Duration = Duration::from_secs(15);
-const TOP: [&str; 2] = ["/dev/cpuset/top-app/cgroup.procs", "/dev/cpuctl/top-app/cgroup.procs"];
-// Urutan: cpu, mem some, mem full, io.
-// NUL di akhir wajib: kernel menimpa byte terakhir yang ditulis.
-const PSI: [(&str, &[u8]); 4] = [
-    ("/proc/pressure/cpu", b"some 20000 500000"),
-    ("/proc/pressure/memory", b"some 15000 500000"),
-    ("/proc/pressure/memory", b"full 5000 500000"),
-    ("/proc/pressure/io", b"some 25000 500000"),
-];
+const CHUNK: u64 = 128 * 1024; // kernel membatasi satu panggilan fadvise
+const STEP: u64 = 8 * MB;
+const STEP_GAP: Duration = Duration::from_millis(40);
+const REPEAT_GAP: Duration = Duration::from_secs(60);
+const SAVE_GAP: Duration = Duration::from_secs(600);
 
-// Slot poll: 0-3 PSI, 4 grup pulsa, 5 config, 6.. perangkat sentuh
-const SLOT_PULSE: usize = 4;
-const SLOT_CONF: usize = 5;
-const SLOT_TOUCH: usize = 6;
-const MAX_TOUCH: usize = 4;
-const NFDS: usize = SLOT_TOUCH + MAX_TOUCH;
+const TOP: [&str; 2] = ["/dev/cpuset/top-app/cgroup.procs", "/dev/cpuctl/top-app/cgroup.procs"];
+// ditulis Android setiap kali proses dipindah ke top-app
+const SWITCH: [&str; 4] = [
+    "/dev/cpuset/top-app/tasks",
+    "/dev/cpuset/top-app/cgroup.procs",
+    "/dev/cpuctl/top-app/tasks",
+    "/dev/cpuctl/top-app/cgroup.procs",
+];
+// Urutan: cpu, mem some, mem full, io. NUL di akhir wajib.
+const PSI: [(&str, &[u8]); 4] = [
+    ("/proc/pressure/cpu", b"some 30000 500000\0"),
+    ("/proc/pressure/memory", b"some 15000 500000\0"),
+    ("/proc/pressure/memory", b"full 5000 500000\0"),
+    ("/proc/pressure/io", b"some 25000 500000\0"),
+];
 
 // ------------------------------- FFI bionic ---------------------------------
 
 const POLLIN: i16 = 0x1;
 const POLLPRI: i16 = 0x2;
 const POLLERR: i16 = 0x8;
-const POLLHUP: i16 = 0x10;
 const POLLNVAL: i16 = 0x20;
 const O_NONBLOCK: i32 = 0o4000;
 const O_CLOEXEC: i32 = 0o2000000;
 const IN_MODIFY: u32 = 0x2;
-const IN_CLOSE_WRITE: u32 = 0x8;
-const IN_MOVED_TO: u32 = 0x80;
-
-// linux/input.h
-const EV_ABS: u16 = 0x03;
-const ABS_MT_POSITION_X: u32 = 0x35;
-const ABS_MT_TRACKING_ID: u16 = 0x39;
-// _IOW('E', 0x93, struct input_mask)
-const EVIOCSMASK: IoctlReq = 0x4010_4593;
-const USZ: usize = std::mem::size_of::<usize>();
-// struct input_event: timeval (2 x usize) + type u16 + code u16 + value i32
-const EV_SIZE: usize = 2 * USZ + 8;
-
-#[cfg(target_os = "android")]
-type IoctlReq = i32;
-#[cfg(not(target_os = "android"))]
-type IoctlReq = std::ffi::c_ulong;
+const POSIX_FADV_WILLNEED: i32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -94,13 +78,6 @@ struct PollFd {
     fd: i32,
     events: i16,
     revents: i16,
-}
-
-#[repr(C)]
-struct InputMask {
-    kind: u32,
-    codes_size: u32,
-    codes_ptr: u64,
 }
 
 #[cfg(target_os = "android")]
@@ -112,9 +89,8 @@ unsafe extern "C" {
     fn poll(fds: *mut PollFd, n: Nfds, timeout_ms: i32) -> i32;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, path: *const c_char, mask: u32) -> i32;
+    fn posix_fadvise64(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-    fn ioctl(fd: i32, req: IoctlReq, ...) -> i32;
-    fn setpriority(which: i32, who: u32, prio: i32) -> i32;
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -123,25 +99,50 @@ extern "C" fn on_signal(_: i32) {
     STOP.store(true, Relaxed);
 }
 
-// ------------------------------- Pengaturan ---------------------------------
-
-fn split_list(s: &str) -> Vec<String> {
-    s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect()
+/// inotify: terbangun setiap ada proses yang menulis salah satu `paths`
+fn watch_modify(paths: &[&str]) -> Option<File> {
+    // SAFETY: flag valid; fd langsung dimiliki File
+    let fd = unsafe { inotify_init1(O_NONBLOCK | O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let mut watched = false;
+    for path in paths {
+        let Ok(path) = CString::new(*path) else { continue };
+        // SAFETY: path diakhiri NUL dan hidup selama pemanggilan
+        watched |= unsafe { inotify_add_watch(fd, path.as_ptr(), IN_MODIFY) } >= 0;
+    }
+    watched.then_some(file)
 }
+
+fn drain(mut watch: &File) {
+    let mut buf = [0u8; 512];
+    while matches!(watch.read(&mut buf), Ok(1..)) {}
+}
+
+// ------------------------------- Pengaturan ---------------------------------
 
 struct Config {
     enabled: bool,
     continuity: bool,
     budget_mb: u64,
     keep: usize,
-    ignore: Vec<String>,
+    ignore: String,
     frameguard: bool,
     target_percent: u32,
     hold_ms: u64,
-    touch: bool,
-    touch_hold_ms: u64,
+    launch_percent: u32,
+    launch_ms: u64,
+    duty_percent: u32,
     predict: bool,
-    readahead_mb: u32,
+    readahead_mb: u64,
+}
+
+fn set<T: std::str::FromStr>(slot: &mut T, v: &str) {
+    if let Ok(x) = v.parse::<T>() {
+        *slot = x;
+    }
 }
 
 impl Config {
@@ -151,130 +152,99 @@ impl Config {
             continuity: true,
             budget_mb: 256,
             keep: 4,
-            ignore: split_list(
-                "com.android.systemui,com.android.launcher3,com.google.android.apps.nexuslauncher",
-            ),
+            ignore: "com.android.systemui,com.miui.home,com.mi.android.globallauncher,com.android.launcher3,com.google.android.apps.nexuslauncher".into(),
             frameguard: true,
-            target_percent: 40,
-            hold_ms: 800,
-            touch: true,
-            touch_hold_ms: 700,
-            predict: false,
-            readahead_mb: 32,
+            target_percent: 30,
+            hold_ms: 600,
+            launch_percent: 50,
+            launch_ms: 1000,
+            duty_percent: 20,
+            predict: true,
+            readahead_mb: 256,
         };
+        // baris belakangan menimpa baris sebelumnya
         for line in fs::read_to_string(CONF).unwrap_or_default().lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = v.trim();
             match k.trim() {
                 "enabled" => c.enabled = v != "0",
                 "continuity" => c.continuity = v != "0",
-                "budget_mb" => c.budget_mb = v.parse().unwrap_or(256),
-                "keep" => c.keep = v.parse().unwrap_or(4),
-                "ignore" => c.ignore = split_list(v),
+                "budget_mb" => set(&mut c.budget_mb, v),
+                "keep" => set(&mut c.keep, v),
+                "ignore" => c.ignore = v.to_string(),
                 "frameguard" => c.frameguard = v != "0",
-                "target_percent" => c.target_percent = v.parse().unwrap_or(40),
-                "hold_ms" => c.hold_ms = v.parse().unwrap_or(800),
-                "touch" => c.touch = v != "0",
-                "touch_hold_ms" => c.touch_hold_ms = v.parse().unwrap_or(700),
+                "target_percent" => set(&mut c.target_percent, v),
+                "hold_ms" => set(&mut c.hold_ms, v),
+                "launch_percent" => set(&mut c.launch_percent, v),
+                "launch_ms" => set(&mut c.launch_ms, v),
+                "duty_percent" => set(&mut c.duty_percent, v),
                 "predict" => c.predict = v != "0",
-                "readahead_mb" => c.readahead_mb = v.parse().unwrap_or(32),
+                "readahead_mb" => set(&mut c.readahead_mb, v),
                 _ => {}
             }
         }
         c.budget_mb = c.budget_mb.clamp(16, 1024) / 16 * 16;
         c.keep = c.keep.clamp(1, 8);
         c.target_percent = c.target_percent.clamp(10, 60);
-        c.hold_ms = c.hold_ms.clamp(200, 2000);
-        c.touch_hold_ms = c.touch_hold_ms.clamp(200, 2000);
-        c.readahead_mb = c.readahead_mb.clamp(4, 128);
+        c.hold_ms = c.hold_ms.clamp(200, 1500);
+        c.launch_percent = c.launch_percent.min(70);
+        c.launch_ms = c.launch_ms.clamp(300, 1500);
+        c.duty_percent = c.duty_percent.clamp(5, 50);
+        c.readahead_mb = c.readahead_mb.clamp(16, 512);
         c
     }
 
     fn ignored(&self, pkg: &str) -> bool {
-        self.ignore.iter().any(|p| p == pkg)
+        self.ignore.split(',').any(|p| p.trim() == pkg)
     }
 }
 
-fn conf_mtime() -> Option<SystemTime> {
-    fs::metadata(CONF).and_then(|m| m.modified()).ok()
+// --------------------------------- Keadaan ----------------------------------
+
+fn read_num(path: impl AsRef<Path>) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-// ------------------------------- Input sentuh -------------------------------
-
-/// Kernel hanya meneruskan ABS_MT_TRACKING_ID (jari turun/naik) ke fd ini,
-/// jadi scroll (~500 event/detik) tidak membangunkan daemon.
-/// false = kernel menolak filter; perangkat tidak dipakai supaya tidak boros baterai.
-fn filter_touch(f: &File) -> bool {
-    let mut bits = [0u8; 8];
-    let code = ABS_MT_TRACKING_ID as usize;
-    bits[code / 8] |= 1 << (code % 8);
-    let mask = InputMask { kind: EV_ABS as u32, codes_size: bits.len() as u32, codes_ptr: bits.as_ptr() as u64 };
-    // SAFETY: fd valid; mask dan bits hidup selama pemanggilan
-    unsafe { ioctl(f.as_raw_fd(), EVIOCSMASK, &mask as *const InputMask) == 0 }
+fn meminfo_mb(key: &str) -> u64 {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with(key))?.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(4096, |kb| kb / 1024)
 }
 
-/// Cari touchscreen: perangkat input yang punya ABS_MT_POSITION_X
-fn find_touch() -> Vec<File> {
-    let list = fs::read_to_string("/proc/bus/input/devices").unwrap_or_default();
-    let mut out = Vec::new();
-    for block in list.split("
+fn battery_low() -> bool {
+    read_num("/sys/class/power_supply/battery/capacity").is_some_and(|c| c <= 20)
+        && !fs::read_to_string("/sys/class/power_supply/battery/status")
+            .unwrap_or_default()
+            .starts_with("Charging")
+}
 
-") {
-        let mut event = None;
-        let mut abs = 0u64;
-        for l in block.lines() {
-            if let Some(h) = l.strip_prefix("H: Handlers=") {
-                event = h.split_whitespace().find(|t| t.starts_with("event")).map(String::from);
-            } else if let Some(b) = l.strip_prefix("B: ABS=") {
-                // kata terakhir = 64 bit terendah
-                abs = b.split_whitespace().last().and_then(|w| u64::from_str_radix(w, 16).ok()).unwrap_or(0);
-            }
-        }
-        if (abs >> ABS_MT_POSITION_X) & 1 == 0 {
-            continue;
-        }
-        let Some(ev) = event else { continue };
-        let Ok(f) = OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(format!("/dev/input/{ev}"))
-        else {
-            continue;
-        };
-        if !filter_touch(&f) {
-            continue; // tanpa filter, ~500 bangun/detik saat menyentuh: tidak sepadan
-        }
-        out.push(f);
-        if out.len() >= MAX_TOUCH {
-            break;
-        }
+struct Screen {
+    node: Option<PathBuf>,
+    trusted: bool,
+}
+
+impl Screen {
+    fn find() -> Self {
+        let node = fs::read_dir("/sys/class/backlight")
+            .ok()
+            .and_then(|dir| dir.flatten().map(|e| e.path().join("brightness")).find(|p| p.exists()))
+            .or_else(|| {
+                Some(PathBuf::from("/sys/class/leds/lcd-backlight/brightness")).filter(|p| p.exists())
+            });
+        Screen { node, trusted: false }
     }
-    out
-}
 
-/// Kuras event; true kalau ada jari turun/naik
-fn read_touch(f: &File) -> io::Result<bool> {
-    let mut r: &File = f;
-    let mut buf = [0u8; EV_SIZE * 32];
-    let mut hit = false;
-    loop {
-        match r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                for c in buf[..n].chunks_exact(EV_SIZE) {
-                    let ty = u16::from_ne_bytes([c[2 * USZ], c[2 * USZ + 1]]);
-                    let code = u16::from_ne_bytes([c[2 * USZ + 2], c[2 * USZ + 3]]);
-                    if ty == EV_ABS && code == ABS_MT_TRACKING_ID {
-                        hit = true;
-                    }
-                }
-                if n < buf.len() {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    /// true kalau menyala atau tidak bisa dipastikan
+    fn on(&mut self) -> bool {
+        let Some(node) = &self.node else { return true };
+        let Some(level) = read_num(node) else { return true };
+        if level > 0 {
+            self.trusted = true;
         }
+        // nilai 0 baru dipercaya kalau node ini pernah melaporkan layar menyala
+        level > 0 || !self.trusted
     }
-    Ok(hit)
 }
 
 // ------------------------------- FrameGuard ---------------------------------
@@ -287,41 +257,13 @@ fn parse_clamp(s: &str) -> Option<u32> {
     }
 }
 
-/// inotify: terbangun setiap ada perubahan pada `path` sesuai `mask`
-fn watch(path: &str, mask: u32) -> Option<File> {
-    let path = CString::new(path).ok()?;
-    // SAFETY: flag valid; fd hasilnya langsung dimiliki File
-    let fd = unsafe { inotify_init1(O_NONBLOCK | O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
-    // SAFETY: path diakhiri NUL dan hidup selama pemanggilan
-    (unsafe { inotify_add_watch(fd, path.as_ptr(), mask) } >= 0).then_some(file)
+fn format_clamp(v: u32) -> String {
+    format!("{}.{:02}\n", v / 100, v % 100)
 }
 
-/// Buang event inotify yang sudah antre
-fn drain(f: &File) {
-    let mut r: &File = f;
-    let mut buf = [0u8; 512];
-    while matches!(r.read(&mut buf), Ok(1..)) {}
-}
-
-/// Catat nilai asli sebelum menimpa, supaya bisa dipulihkan kalau daemon mati.
-/// Memakai fd yang tetap terbuka: tanpa open/close per pulsa.
-fn save_state(state: &Option<File>, path: &str, target: u32, hal: u32) {
-    let Some(f) = state else { return };
-    let mut buf = [0u8; 160];
-    let mut c = Cursor::new(&mut buf[..]);
-    if write!(c, "{path}
-{target}
-{hal}
-").is_err() {
-        return;
-    }
-    let n = c.position() as usize;
-    let _ = f.set_len(0);
-    let _ = f.write_all_at(&buf[..n], 0);
+/// Catat nilai asli sebelum menimpa, supaya bisa dipulihkan kalau daemon mati
+fn save_state(path: &str, target: u32, hal: u32) {
+    let _ = fs::write(FG_STATE, format!("{path}\n{target}\n{hal}\n"));
 }
 
 /// Daemon mati saat pulsa aktif (mis. SIGKILL): kembalikan nilai sebelumnya
@@ -332,8 +274,7 @@ fn recover() {
         let mut nums = lines.filter_map(|l| l.parse::<u32>().ok());
         if let (Some(target), Some(hal)) = (nums.next(), nums.next()) {
             if fs::read_to_string(path).ok().and_then(|s| parse_clamp(&s)) == Some(target) {
-                let _ = fs::write(path, format!("{}.{:02}
-", hal / 100, hal % 100));
+                let _ = fs::write(path, format_clamp(hal));
             }
         }
     }
@@ -343,7 +284,7 @@ fn recover() {
 /// Satu cgroup CPU; fd dibuka sekali supaya jalur pulsa tidak mencari path lagi
 struct Group {
     path: String,
-    procs: File,
+    procs: String,
     clamp: File,
     watch: File,
 }
@@ -353,15 +294,13 @@ impl Group {
         ["/dev/cpuctl", CGROOT].iter().find_map(|root| {
             let path = format!("{root}/{name}/cpu.uclamp.min");
             let clamp = OpenOptions::new().read(true).write(true).open(&path).ok()?;
-            let watch = watch(&path, IN_MODIFY)?;
-            let procs = File::open(format!("{root}/{name}/cgroup.procs")).ok()?;
-            Some(Group { path, procs, clamp, watch })
+            let watch = watch_modify(&[path.as_str()])?;
+            Some(Group { procs: format!("{root}/{name}/cgroup.procs"), path, clamp, watch })
         })
     }
 
     fn busy(&self) -> bool {
-        let mut b = [0u8; 1];
-        self.procs.read_at(&mut b, 0).is_ok_and(|n| n > 0)
+        File::open(&self.procs).and_then(|mut f| f.read(&mut [0])).is_ok_and(|n| n > 0)
     }
 
     fn read(&self) -> Option<u32> {
@@ -371,16 +310,7 @@ impl Group {
     }
 
     fn write(&self, value: u32) -> io::Result<()> {
-        let mut b = [0u8; 12];
-        let mut c = Cursor::new(&mut b[..]);
-        write!(c, "{}.{:02}
-", value / 100, value % 100)?;
-        let n = c.position() as usize;
-        self.clamp.write_all_at(&b[..n], 0)
-    }
-
-    fn drain(&self) {
-        drain(&self.watch);
+        self.clamp.write_all_at(format_clamp(value).as_bytes(), 0)
     }
 }
 
@@ -388,6 +318,7 @@ struct Pulse {
     group: usize,
     target: u32,
     hal: u32, // nilai terakhir milik platform; dipulihkan setelah pulsa
+    start: Instant,
     end: Instant,
     cap: Instant,
 }
@@ -395,32 +326,52 @@ struct Pulse {
 struct FrameGuard {
     groups: Vec<Group>, // urut prioritas: top-app, foreground
     pulse: Option<Pulse>,
-    state: Option<File>,
     cooldown: Instant,
+    credit: Duration,
+    refilled: Instant,
+    duty: u32,
     pulses: u64,
+    launches: u64,
     overrides: u64,
+    boosted: Duration,
 }
 
 impl FrameGuard {
     fn new() -> Self {
-        let state = OpenOptions::new().write(true).create(true).truncate(true).open(FG_STATE).ok();
+        let now = Instant::now();
         FrameGuard {
             groups: Vec::new(),
             pulse: None,
-            state,
-            cooldown: Instant::now(),
+            cooldown: now,
+            credit: CREDIT_MAX,
+            refilled: now,
+            duty: 20,
             pulses: 0,
+            launches: 0,
             overrides: 0,
+            boosted: Duration::ZERO,
         }
     }
 
-    /// Event PSI CPU atau sentuhan: mulai pulsa, atau perpanjang sampai batas keras
-    fn contention(&mut self, now: Instant, target: u32, hold: Duration) {
+    /// Jatah boost terisi kembali sebesar duty% dari waktu yang lewat
+    fn refill(&mut self, now: Instant) {
+        let gain = now.saturating_duration_since(self.refilled) * self.duty / 100;
+        self.credit = (self.credit + gain).min(CREDIT_MAX);
+        self.refilled = now;
+    }
+
+    /// Mulai pulsa, atau kuatkan dan perpanjang yang sedang berjalan
+    fn boost(&mut self, now: Instant, target: u32, hold: Duration) {
         if let Some(p) = &mut self.pulse {
             p.end = p.end.max((now + hold).min(p.cap));
+            if target > p.target {
+                p.target = target;
+                self.enforce();
+            }
             return;
         }
-        if now < self.cooldown {
+        self.refill(now);
+        if now < self.cooldown || self.credit < CREDIT_MIN {
             return;
         }
         let Some(group) = self.groups.iter().position(Group::busy) else { return };
@@ -428,7 +379,8 @@ impl FrameGuard {
         if hal >= target {
             return; // platform sudah memberi sebesar itu atau lebih
         }
-        self.pulse = Some(Pulse { group, target, hal, end: now + hold, cap: now + MAX_PULSE });
+        let cap = now + MAX_PULSE.min(self.credit);
+        self.pulse = Some(Pulse { group, target, hal, start: now, end: (now + hold).min(cap), cap });
         self.pulses += 1;
         self.enforce();
     }
@@ -439,11 +391,11 @@ impl FrameGuard {
         let g = &self.groups[p.group];
         // maks. 3 putaran supaya tidak pernah berputar tanpa henti
         for _ in 0..3 {
-            save_state(&self.state, &g.path, p.target, p.hal);
+            save_state(&g.path, p.target, p.hal);
             if g.write(p.target).is_err() {
                 return;
             }
-            g.drain(); // event dari tulisan sendiri
+            drain(&g.watch); // event dari tulisan sendiri
             match g.read() {
                 Some(cur) if cur != p.target => {
                     p.hal = cur;
@@ -457,21 +409,17 @@ impl FrameGuard {
     }
 
     /// Ada yang menulis saat pulsa aktif. Lebih rendah: rebut lagi.
-    /// Sama atau lebih tinggi: biarkan.
     fn defend(&mut self) {
         let Some(p) = &mut self.pulse else { return };
         let g = &self.groups[p.group];
-        g.drain();
+        drain(&g.watch);
         let Some(cur) = g.read() else { return };
-        if cur == p.target {
-            return; // tidak ada yang berubah; jangan timpa nilai HAL yang tercatat
-        }
         p.hal = cur;
         if cur < p.target {
             self.overrides += 1;
             self.enforce();
         } else {
-            save_state(&self.state, &g.path, p.target, cur);
+            save_state(&g.path, p.target, cur);
         }
     }
 
@@ -487,17 +435,18 @@ impl FrameGuard {
 
     fn release(&mut self) {
         let Some(p) = self.pulse.take() else { return };
+        let now = Instant::now();
+        let used = now.saturating_duration_since(p.start);
+        self.refill(now);
+        self.credit = self.credit.saturating_sub(used);
+        self.boosted += used;
         let g = &self.groups[p.group];
         // pulihkan hanya kalau nilainya masih tulisan kita
         if g.read() != Some(p.target) || g.write(p.hal).is_ok() {
-            if let Some(f) = &self.state {
-                let _ = f.set_len(0); // kosong = tidak ada yang perlu dipulihkan
-            }
+            let _ = fs::remove_file(FG_STATE);
         }
     }
 }
-
-// ------------------------------ PSI & Predict -------------------------------
 
 fn psi_open((path, trigger): (&str, &[u8])) -> Option<File> {
     let mut f = OpenOptions::new().read(true).write(true).custom_flags(O_NONBLOCK).open(path).ok()?;
@@ -505,50 +454,203 @@ fn psi_open((path, trigger): (&str, &[u8])) -> Option<File> {
     Some(f)
 }
 
-/// Keadaan agen Launch; mtime berkas activity adalah heartbeat-nya
-fn agent_state() -> &'static str {
-    let fresh = fs::metadata(ACTIVITY)
-        .and_then(|m| m.modified())
-        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < AGENT_TTL));
-    if !fresh {
-        return "agent_inactive";
-    }
-    match fs::read_to_string(ACTIVITY).unwrap_or_default().trim() {
-        "learning" => "agent_learning",
-        "prefetching" => "agent_prefetching",
-        "limited" => "agent_reports_limit",
-        _ => "agent_idle",
-    }
+// --------------------------------- Predict ----------------------------------
+
+/// Berkas milik app yang dipetakan prosesnya (APK, odex, vdex, art, .so)
+fn mapped_files(pid: &str) -> Vec<String> {
+    let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
+    let mut files: Vec<String> = maps
+        .lines()
+        .filter_map(|l| l.find("/data/").map(|i| &l[i..]))
+        .filter(|p| p.starts_with("/data/app/") || p.starts_with("/data/dalvik-cache/"))
+        .filter(|p| {
+            [".apk", ".odex", ".vdex", ".art", ".so", ".dex", ".jar"].iter().any(|x| p.ends_with(*x))
+        })
+        .map(str::to_string)
+        .collect();
+    files.sort();
+    files.dedup();
+    // kode terkompilasi dulu, lalu APK, lalu pustaka native
+    files.sort_by_key(|f| if f.ends_with(".so") { 2 } else if f.ends_with(".apk") { 1 } else { 0 });
+    files.truncate(64);
+    files
 }
 
-/// Tulis lalu rename, supaya agen tidak pernah membaca setengah isi
-fn publish(budget: &str) {
-    const TMP: &str = "/dev/lipton_predict.budget.tmp";
-    if fs::write(TMP, budget).is_ok() {
-        let _ = fs::rename(TMP, BUDGET);
+struct Predictor {
+    next: HashMap<String, Vec<(String, u32)>>, // app -> penerus dan hitungannya
+    files: HashMap<String, Vec<String>>,       // app -> berkas yang dipakainya
+    scanned: HashSet<String>,
+    done: HashMap<String, Instant>,
+    queue: VecDeque<(File, u64, u64)>, // berkas, posisi, batas
+    due: Option<Instant>,
+    last: String,
+    note: String,
+    prefetches: u64,
+    dirty: bool,
+    saved: Instant,
+}
+
+impl Predictor {
+    fn load() -> Self {
+        let mut p = Predictor {
+            next: HashMap::new(),
+            files: HashMap::new(),
+            scanned: HashSet::new(),
+            done: HashMap::new(),
+            queue: VecDeque::new(),
+            due: None,
+            last: String::new(),
+            note: String::new(),
+            prefetches: 0,
+            dirty: false,
+            saved: Instant::now(),
+        };
+        for line in fs::read_to_string(MODEL).unwrap_or_default().lines() {
+            let mut f = line.split('\t');
+            match (f.next(), f.next(), f.next(), f.next()) {
+                (Some("T"), Some(from), Some(to), Some(n)) => {
+                    if let Ok(n) = n.parse::<u32>() {
+                        p.next.entry(from.to_string()).or_default().push((to.to_string(), n));
+                    }
+                }
+                (Some("F"), Some(pkg), Some(path), None) => {
+                    p.files.entry(pkg.to_string()).or_default().push(path.to_string());
+                }
+                _ => {}
+            }
+        }
+        p
+    }
+
+    fn save(&mut self) {
+        self.saved = Instant::now();
+        if !self.dirty {
+            return;
+        }
+        let mut out = String::new();
+        for (from, list) in &self.next {
+            for (to, n) in list {
+                out += &format!("T\t{from}\t{to}\t{n}\n");
+            }
+        }
+        for (pkg, list) in &self.files {
+            for path in list {
+                out += &format!("F\t{pkg}\t{path}\n");
+            }
+        }
+        if fs::write(MODEL_TMP, out).and_then(|_| fs::rename(MODEL_TMP, MODEL)).is_ok() {
+            self.dirty = false;
+        }
+    }
+
+    fn learn(&mut self, to: &str) {
+        if !self.last.is_empty() && self.last != to {
+            let list = self.next.entry(self.last.clone()).or_default();
+            match list.iter_mut().find(|(p, _)| *p == to) {
+                Some((_, n)) => *n += 1,
+                None => list.push((to.to_string(), 1)),
+            }
+            // kebiasaan lama pudar perlahan
+            if list.iter().map(|(_, n)| n).sum::<u32>() > 64 {
+                list.iter_mut().for_each(|(_, n)| *n /= 2);
+                list.retain(|(_, n)| *n > 0);
+            }
+            if list.len() > 8 {
+                list.sort_by(|a, b| b.1.cmp(&a.1));
+                list.truncate(8);
+            }
+            self.dirty = true;
+        }
+        self.last = to.to_string();
+    }
+
+    fn scan(&mut self, pkg: &str, pid: &str) {
+        if !self.scanned.insert(pkg.to_string()) {
+            return;
+        }
+        let files = mapped_files(pid);
+        if !files.is_empty() && self.files.get(pkg) != Some(&files) {
+            self.files.insert(pkg.to_string(), files);
+            self.dirty = true;
+        }
+    }
+
+    /// Penerus paling mungkin (maks. 2, masing-masing minimal 25%)
+    fn candidates(&self, recent: &VecDeque<(String, u32)>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(list) = self.next.get(&self.last) {
+            let total: u32 = list.iter().map(|(_, n)| n).sum();
+            let mut best: Vec<&(String, u32)> =
+                list.iter().filter(|(_, n)| *n >= 2 && *n * 4 >= total).collect();
+            best.sort_by(|a, b| b.1.cmp(&a.1));
+            out.extend(best.iter().take(2).map(|(p, _)| p.clone()));
+        }
+        // data belum cukup: app sebelumnya adalah tebakan terbaik
+        if out.is_empty() {
+            out.extend(recent.iter().map(|(p, _)| p).find(|p| **p != self.last).cloned());
+        }
+        out
+    }
+
+    fn start(&mut self, now: Instant, apps: Vec<String>, budget: u64) {
+        let mut left = budget;
+        for pkg in apps {
+            if left == 0 {
+                break;
+            }
+            if self.done.get(&pkg).is_some_and(|t| now.saturating_duration_since(*t) < REPEAT_GAP) {
+                continue;
+            }
+            let before = left;
+            for path in self.files.get(&pkg).into_iter().flatten() {
+                if left == 0 {
+                    break;
+                }
+                let Ok(file) = File::open(path) else { continue };
+                let len = file.metadata().map_or(0, |m| m.len()).min(left);
+                left -= len;
+                self.queue.push_back((file, 0, len));
+            }
+            if left == before {
+                self.scanned.remove(&pkg); // berkas hilang (app diperbarui): pelajari ulang
+                continue;
+            }
+            self.note = format!("{pkg} {} MB", (before - left) / MB);
+            self.prefetches += 1;
+            self.done.insert(pkg, now);
+        }
+    }
+
+    /// Minta kernel memuat sedikit demi sedikit, tanpa menahan loop utama
+    fn step(&mut self) {
+        let mut left = STEP;
+        while left > 0 {
+            let Some((file, pos, end)) = self.queue.front_mut() else { return };
+            let len = CHUNK.min(*end - *pos);
+            // SAFETY: fd valid selama File masih di antrean
+            unsafe { posix_fadvise64(file.as_raw_fd(), *pos as i64, len as i64, POSIX_FADV_WILLNEED) };
+            *pos += len;
+            left = left.saturating_sub(len.max(1));
+            if *pos >= *end {
+                self.queue.pop_front();
+            }
+        }
     }
 }
 
 // ------------------------------- Continuity ---------------------------------
 
-type App = (String, u32);
-
-/// Cache: kalau daftar PID top-app tidak berubah, hasil pemindaian dipakai ulang
-#[derive(Default)]
-struct TopCache {
-    procs: String,
-    apps: Vec<App>,
-    valid: bool,
+struct App {
+    pkg: String,
+    uid: u32,
+    pid: String,
 }
 
 /// App yang sedang di layar: anggota grup top-app dengan oom_score_adj 0
-fn top_apps(cache: &mut TopCache) -> Vec<App> {
+fn top_apps() -> Vec<App> {
     let procs = fs::read_to_string(TOP[0])
         .or_else(|_| fs::read_to_string(TOP[1]))
         .unwrap_or_default();
-    if cache.valid && procs == cache.procs {
-        return cache.apps.clone();
-    }
     let mut apps: Vec<App> = procs
         .lines()
         .filter_map(|pid| {
@@ -562,19 +664,13 @@ fn top_apps(cache: &mut TopCache) -> Vec<App> {
             if !(10_000..20_000).contains(&(uid % 100_000)) {
                 return None;
             }
-            let cmd = fs::read(format!("{dir}/cmdline")).ok()?;
-            let end = cmd.iter().position(|&c| c == 0 || c == b':').unwrap_or(cmd.len());
-            if end == 0 {
-                return None;
-            }
-            Some((String::from_utf8_lossy(&cmd[..end]).into_owned(), uid))
+            let cmd = fs::read_to_string(format!("{dir}/cmdline")).ok()?;
+            let pkg = cmd.split(|c: char| c == '\0' || c == ':').next()?.to_string();
+            Some(App { pkg, uid, pid: pid.to_string() })
         })
         .collect();
-    apps.sort_by_key(|a| a.1);
-    apps.dedup_by_key(|a| a.1);
-    cache.procs = procs;
-    cache.apps = apps.clone();
-    cache.valid = true;
+    apps.sort_by_key(|a| a.uid);
+    apps.dedup_by_key(|a| a.uid);
     apps
 }
 
@@ -615,21 +711,12 @@ fn reset() {
     let _ = set_low(&Path::new(CGROOT).join("apps"), 0);
 }
 
-fn ram_mb() -> u64 {
-    static RAM: OnceLock<u64> = OnceLock::new();
-    *RAM.get_or_init(|| {
-        fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-            .map_or(4096, |kb| kb / 1024)
-    })
-}
-
 /// Bagi anggaran rata ke `keep` app terbaru yang masih hidup
-fn apply(cfg: &Config, recent: &VecDeque<App>, applied: &mut Vec<PathBuf>) -> (String, String) {
-    let budget = cfg.budget_mb.min(ram_mb() / 8);
+fn apply(cfg: &Config, recent: &VecDeque<(String, u32)>, applied: &mut Vec<PathBuf>) -> (String, String) {
+    let budget = cfg.budget_mb.min(meminfo_mb("MemTotal:") / 8);
     let live: Vec<(&str, PathBuf)> = recent
         .iter()
+        .filter(|(pkg, _)| !cfg.ignored(pkg))
         .filter_map(|(pkg, uid)| Some((pkg.as_str(), uid_dir(*uid)?)))
         .filter(|(_, dir)| !persistent(dir))
         .take(cfg.keep)
@@ -659,8 +746,7 @@ fn apply(cfg: &Config, recent: &VecDeque<App>, applied: &mut Vec<PathBuf>) -> (S
         match set_low(dir, share) {
             Ok(()) => {
                 applied.push(dir.clone());
-                detail += &format!("{pkg}: {} MB
-", share / MB);
+                detail += &format!("{pkg}: {} MB\n", share / MB);
             }
             Err(e) => error = Some(e),
         }
@@ -676,35 +762,10 @@ fn apply(cfg: &Config, recent: &VecDeque<App>, applied: &mut Vec<PathBuf>) -> (S
     (line, detail)
 }
 
-/// Status ke file (tmpfs), dan ke deskripsi module supaya terlihat di manager
-fn report(moddir: &Path, line: &str, detail: &str) {
-    let _ = fs::write(STATUS, format!("{line}
-{detail}"));
-    let prop = moddir.join("module.prop");
-    if let Ok(old) = fs::read_to_string(&prop) {
-        let new: String = old
-            .lines()
-            .map(|l| {
-                if l.starts_with("description=") {
-                    format!("description={line}
-")
-                } else {
-                    format!("{l}
-")
-                }
-            })
-            .collect();
-        if new != old {
-            let _ = fs::write(&prop, new);
-        }
-    }
-}
-
 fn update(
     on: bool,
     cfg: &Config,
-    top: Vec<App>,
-    recent: &mut VecDeque<App>,
+    recent: &VecDeque<(String, u32)>,
     applied: &mut Vec<PathBuf>,
 ) -> (String, String) {
     if !on {
@@ -714,14 +775,28 @@ fn update(
         }
         return ("[Disabled] continuity mati".into(), String::new());
     }
-    for (pkg, uid) in top {
-        if !cfg.ignored(&pkg) {
-            recent.retain(|(_, u)| *u != uid);
-            recent.push_front((pkg, uid));
+    apply(cfg, recent, applied)
+}
+
+/// Status ke file, dan ke deskripsi module supaya terlihat di manager
+fn report(moddir: &Path, line: &str, detail: &str) {
+    let _ = fs::write(STATUS, format!("{line}\n{detail}"));
+    let prop = moddir.join("module.prop");
+    if let Ok(old) = fs::read_to_string(&prop) {
+        let new: String = old
+            .lines()
+            .map(|l| {
+                if l.starts_with("description=") {
+                    format!("description={line}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        if new != old {
+            let _ = fs::write(&prop, new);
         }
     }
-    recent.truncate(16);
-    apply(cfg, recent, applied)
 }
 
 // ----------------------------------- Inti -----------------------------------
@@ -735,7 +810,6 @@ fn main() {
     }
     let moddir = PathBuf::from(if arg.is_empty() { "/data/adb/modules/antaru_boost" } else { arg.as_str() });
 
-    // Continuity yang tidak tersedia tidak lagi mematikan fitur lain
     let controllers = fs::read_to_string(format!("{CGROOT}/cgroup.controllers")).unwrap_or_default();
     let blocked = if !controllers.split_whitespace().any(|c| c == "memory") {
         Some("[Unavailable] cgroup v2 memory tidak tersedia")
@@ -749,37 +823,32 @@ fn main() {
         // SAFETY: handler hanya menulis satu atomic (SIGINT, SIGTERM)
         unsafe { signal(sig, on_signal) };
     }
-    // Bangun lebih cepat saat ada event: pulsa harus tertulis sebelum frame pertama
-    // SAFETY: panggilan sederhana; kegagalan (tanpa hak) tidak berbahaya
-    unsafe { setpriority(0, 0, -8) };
-
     reset();
     recover();
 
     let mut cfg = Config::load();
-    let mut cfg_mtime = conf_mtime();
-    let mut cfg_gen: u64 = 0;
-    let conf_watch = watch(CONF_DIR, IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO);
-
     let mut fg = FrameGuard::new();
+    let mut pred = Predictor::load();
+    let mut screen = Screen::find();
+    let switch = watch_modify(&SWITCH);
     let mut psi: [Option<File>; 4] = [None, None, None, None];
-    let mut touch: Vec<File> = Vec::new();
-    let mut touch_scan_at = Instant::now();
+    let (mut on, mut awake, mut low) = (false, true, false);
     let (mut fg_on, mut predict_on) = (false, false);
-    let mut recent: VecDeque<App> = VecDeque::new();
+    let (mut target, mut launch) = (3000, 0);
+    let mut front: Vec<App> = Vec::new();
+    let mut recent: VecDeque<(String, u32)> = VecDeque::new();
     let mut applied = Vec::new();
-    let mut top_cache = TopCache::default();
-    let mut seen: Option<(bool, u64)> = None;
-    let mut seen_top: Vec<App> = Vec::new();
+    let mut seen = String::new();
     let mut cont = (
         blocked.unwrap_or("[Waiting] menunggu perpindahan app").to_string(),
         String::new(),
     );
     let mut reported = (String::new(), String::new());
-    let mut last_budget: Option<(u8, u32, &'static str)> = None;
     let mut next_tick = Instant::now();
-    let mut mem_until = next_tick;
-    let mut io_until = next_tick;
+    let mut last_scan = next_tick;
+    let mut scan_at: Option<Instant> = None;
+    let mut again = false;
+    let (mut mem_until, mut io_until) = (next_tick, next_tick);
 
     while !STOP.load(Relaxed) {
         let now = Instant::now();
@@ -787,26 +856,28 @@ fn main() {
 
         let tick = now >= next_tick;
         if tick {
-            let m = conf_mtime();
-            if m != cfg_mtime {
-                cfg = Config::load();
-                cfg_mtime = m;
-                cfg_gen += 1;
-            }
-            let on = cfg.enabled && !moddir.join("disable").exists() && !moddir.join("remove").exists();
-            fg_on = on && cfg.frameguard;
-            predict_on = on && cfg.predict;
-            let cont_on = on && cfg.continuity;
-            let idle = !fg_on && !predict_on && !cont_on && fg.pulse.is_none();
-            next_tick = now + if idle { TICK_IDLE } else { TICK };
+            cfg = Config::load();
+            on = cfg.enabled && !moddir.join("disable").exists() && !moddir.join("remove").exists();
+            awake = screen.on();
+            low = battery_low();
+            fg_on = on && awake && cfg.frameguard;
+            predict_on = on && awake && !low && cfg.predict;
+
+            // baterai lemah: dorongan lebih kecil, jatah separuh
+            let cut = if low { 10 } else { 0 };
+            target = cfg.target_percent.saturating_sub(cut).max(10) * 100;
+            launch = match cfg.launch_percent {
+                0 => 0,
+                p => p.saturating_sub(cut).max(10) * 100,
+            };
+            fg.duty = if low { cfg.duty_percent / 2 } else { cfg.duty_percent };
 
             if fg_on && fg.groups.is_empty() {
                 fg.groups = ["top-app", "foreground"].iter().filter_map(|n| Group::open(n)).collect();
             }
-            if fg.pulse.as_ref().is_some_and(|p| !fg_on || p.target != cfg.target_percent * 100) {
+            if !fg_on {
                 fg.release();
             }
-            // trigger PSI hanya dipasang untuk fitur yang menyala
             let want_cpu = fg_on && !fg.groups.is_empty();
             for (i, slot) in psi.iter_mut().enumerate() {
                 let want = if i == 0 { want_cpu } else { predict_on };
@@ -816,72 +887,113 @@ fn main() {
                     *slot = psi_open(PSI[i]);
                 }
             }
-
-            // perangkat sentuh hanya dibuka saat fiturnya menyala
-            if want_cpu && cfg.touch {
-                if touch.is_empty() && now >= touch_scan_at {
-                    touch = find_touch();
-                    touch_scan_at = now + TOUCH_RESCAN;
-                }
-            } else {
-                touch.clear();
+            if !predict_on {
+                pred.queue.clear();
+                pred.due = None;
             }
+            if pred.saved.elapsed() >= SAVE_GAP {
+                pred.save();
+            }
+            if awake {
+                scan_at = Some(now);
+            }
+            let secs = if !awake { 15 } else if switch.is_some() { 5 } else { 2 };
+            next_tick = now + Duration::from_secs(secs);
+        }
 
-            if blocked.is_none() {
-                let top = if cont_on { top_apps(&mut top_cache) } else { Vec::new() };
-                // hanya menulis kalau app di layar atau pengaturan berubah
-                if seen != Some((cont_on, cfg_gen)) || top != seen_top {
-                    seen = Some((cont_on, cfg_gen));
-                    seen_top = top.clone();
-                    cont = update(cont_on, &cfg, top, &mut recent, &mut applied);
+        // Pergantian app di layar
+        let mut changed = false;
+        if scan_at.is_some_and(|t| now >= t) {
+            scan_at = None;
+            last_scan = now;
+            let apps = top_apps();
+            changed = !apps.is_empty()
+                && apps.iter().map(|a| &a.pkg).ne(front.iter().map(|a| &a.pkg));
+            if changed {
+                again = false;
+                let newcomer = !front.is_empty()
+                    && apps.iter().any(|a| front.iter().all(|f| f.pkg != a.pkg));
+                if newcomer && fg_on && launch > 0 {
+                    fg.launches += 1;
+                    fg.boost(now, launch, Duration::from_millis(cfg.launch_ms));
                 }
+                for a in apps.iter().filter(|a| !cfg.ignored(&a.pkg)) {
+                    recent.retain(|(_, uid)| *uid != a.uid);
+                    recent.push_front((a.pkg.clone(), a.uid));
+                }
+                recent.truncate(16);
+                if predict_on {
+                    let real = apps.iter().find(|a| !cfg.ignored(&a.pkg));
+                    if let Some(a) = real {
+                        pred.learn(&a.pkg);
+                    }
+                    // jangan bersaing dengan app yang sedang dibuka; di launcher, lebih cepat
+                    pred.queue.clear();
+                    let wait = if real.is_some() { 3000 } else { 600 };
+                    pred.due = Some(now + Duration::from_millis(wait));
+                }
+                front = apps;
+            } else if again {
+                again = false;
+                scan_at = Some(now + SCAN_GAP);
             }
         }
 
-        // Predict: tekanan memori atau I/O menutup anggaran prefetch
-        let reason = if !predict_on {
-            "disabled"
-        } else if psi[1..].iter().any(Option::is_none) {
-            "psi_unavailable"
-        } else if now < mem_until {
-            "memory_pressure"
-        } else if now < io_until {
-            "io_pressure"
-        } else {
-            "ok"
-        };
-        let (allowed, mb) = if reason == "ok" { (1u8, cfg.readahead_mb) } else { (0u8, 0) };
-        if last_budget != Some((allowed, mb, reason)) {
-            last_budget = Some((allowed, mb, reason));
-            publish(&format!("allowed={allowed}
-max_read_mb={mb}
-reason={reason}
-"));
+        if blocked.is_none() && (tick || changed) {
+            let cont_on = on && cfg.continuity;
+            let names: Vec<&str> = front.iter().map(|a| a.pkg.as_str()).collect();
+            let key = format!("{cont_on} {} {} {} {names:?}", cfg.budget_mb, cfg.keep, cfg.ignore);
+            if key != seen {
+                seen = key;
+                cont = update(cont_on, &cfg, &recent, &mut applied);
+            }
         }
 
-        if tick {
-            let fg_line = if !fg_on {
+        // Predict: hanya saat memori dan I/O tenang
+        let calm = now >= mem_until && now >= io_until && psi[1..].iter().all(Option::is_some);
+        if predict_on {
+            if !calm {
+                pred.queue.clear();
+            }
+            if pred.due.is_some_and(|t| now >= t) {
+                pred.due = None;
+                if calm {
+                    if let Some(a) = front.iter().find(|a| a.pkg == pred.last) {
+                        pred.scan(&a.pkg, &a.pid);
+                    }
+                    let budget = (cfg.readahead_mb * MB).min(meminfo_mb("MemAvailable:") * MB / 8);
+                    let apps = pred.candidates(&recent);
+                    pred.start(now, apps, budget);
+                }
+            }
+            pred.step();
+        }
+
+        if tick || changed {
+            let fg_line = if !(on && cfg.frameguard) {
                 "mati"
-            } else if fg.groups.is_empty() {
+            } else if awake && fg.groups.is_empty() {
                 "tidak tersedia (cpu.uclamp.min)"
-            } else if psi[0].is_none() {
+            } else if awake && psi[0].is_none() {
                 "tidak tersedia (PSI)"
             } else {
                 "aktif"
             };
+            let predict_line = if on && cfg.predict { "aktif" } else { "mati" };
             let status = (
-                format!("{} | FrameGuard {fg_line}", cont.0),
+                format!("{} | FrameGuard {fg_line} | Predict {predict_line}", cont.0),
                 format!(
-                    "{}frameguard_pulses={}
-frameguard_hal_overrides={}
-touch_devices={}
-predict={}
-",
+                    "{}layar={}\nmode={}\nframeguard_pulses={}\nlaunch_boosts={}\nframeguard_hal_overrides={}\nboost_total_s={}\npredict_apps={}\npredict_prefetches={}\npredict_last={}\n",
                     cont.1,
+                    if awake { "nyala" } else { "mati" },
+                    if low { "hemat" } else { "normal" },
                     fg.pulses,
+                    fg.launches,
                     fg.overrides,
-                    touch.len(),
-                    if reason == "ok" { agent_state() } else { reason },
+                    fg.boosted.as_secs(),
+                    pred.files.len(),
+                    pred.prefetches,
+                    pred.note,
                 ),
             );
             if status != reported {
@@ -891,85 +1003,64 @@ predict={}
         }
 
         // Tidur sampai ada event atau tenggat terdekat (tidak membangunkan HP yang suspend)
-        let mut fds = [PollFd { fd: -1, events: 0, revents: 0 }; NFDS];
+        let mut fds = [PollFd { fd: -1, events: 0, revents: 0 }; 6];
         for (slot, file) in fds.iter_mut().zip(&psi) {
             if let Some(file) = file {
                 *slot = PollFd { fd: file.as_raw_fd(), events: POLLPRI, revents: 0 };
             }
         }
         if let Some(p) = &fg.pulse {
-            fds[SLOT_PULSE] = PollFd { fd: fg.groups[p.group].watch.as_raw_fd(), events: POLLIN, revents: 0 };
+            fds[4] = PollFd { fd: fg.groups[p.group].watch.as_raw_fd(), events: POLLIN, revents: 0 };
         }
-        if let Some(w) = &conf_watch {
-            fds[SLOT_CONF] = PollFd { fd: w.as_raw_fd(), events: POLLIN, revents: 0 };
-        }
-        for (i, f) in touch.iter().enumerate() {
-            fds[SLOT_TOUCH + i] = PollFd { fd: f.as_raw_fd(), events: POLLIN, revents: 0 };
+        if let Some(w) = &switch {
+            fds[5] = PollFd { fd: w.as_raw_fd(), events: POLLIN, revents: 0 };
         }
         let wake = [
             fg.pulse.as_ref().map(|p| p.end),
-            Some(mem_until).filter(|t| *t > now),
-            Some(io_until).filter(|t| *t > now),
+            scan_at,
+            pred.due,
+            (!pred.queue.is_empty()).then(|| now + STEP_GAP),
         ]
         .iter()
         .flatten()
         .fold(next_tick, |a, &b| a.min(b));
         let ms = wake.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
-        // SAFETY: fds adalah array PollFd valid sepanjang NFDS
-        if unsafe { poll(fds.as_mut_ptr(), NFDS as Nfds, ms) } <= 0 {
+        // SAFETY: fds adalah array PollFd valid sepanjang 6
+        if unsafe { poll(fds.as_mut_ptr(), 6, ms) } <= 0 {
             continue; // tenggat tercapai, atau diputus sinyal
         }
 
         let now = Instant::now();
-
-        // Sentuhan diproses lebih dulu: ini jalur yang paling peka latensi
-        let mut hit = false;
-        let mut dead: Vec<usize> = Vec::new();
-        for (i, f) in touch.iter().enumerate() {
-            let r = fds[SLOT_TOUCH + i].revents;
-            if r & (POLLERR | POLLHUP | POLLNVAL) != 0 {
-                dead.push(i);
-            } else if r & POLLIN != 0 {
-                match read_touch(f) {
-                    Ok(h) => hit |= h,
-                    Err(_) => dead.push(i),
-                }
-            }
-        }
-        for i in dead.into_iter().rev() {
-            touch.remove(i);
-            touch_scan_at = now; // cari ulang di tick berikutnya
-        }
-        if hit && fg_on {
-            fg.contention(now, cfg.target_percent * 100, Duration::from_millis(cfg.touch_hold_ms));
-        }
-
         for (i, fd) in fds[..4].iter().enumerate() {
             if fd.revents & (POLLERR | POLLNVAL) != 0 {
                 psi[i] = None; // dipasang lagi di tick berikutnya
             } else if fd.revents & POLLPRI != 0 {
                 match i {
-                    0 => fg.contention(now, cfg.target_percent * 100, Duration::from_millis(cfg.hold_ms)),
+                    0 => fg.boost(now, target, Duration::from_millis(cfg.hold_ms)),
                     1 | 2 => mem_until = now + MEM_LINGER,
                     _ => io_until = now + IO_LINGER,
                 }
             }
         }
-        if fds[SLOT_PULSE].revents & POLLIN != 0 {
+        if fds[4].revents & POLLIN != 0 {
             fg.defend();
         }
-        if fds[SLOT_CONF].revents & POLLIN != 0 {
-            if let Some(w) = &conf_watch {
+        if fds[5].revents & POLLIN != 0 {
+            if let Some(w) = &switch {
                 drain(w);
             }
-            next_tick = now; // config mungkin berubah: proses di iterasi berikutnya
+            if screen.on() != awake {
+                next_tick = now; // layar baru menyala atau mati
+            } else if awake {
+                scan_at.get_or_insert(now.max(last_scan + SCAN_GAP));
+                again = true;
+            }
         }
     }
 
     // Keluar bersih: semua nilai kembali seperti semula
     fg.release();
     reset();
-    let _ = fs::remove_file(FG_STATE);
-    let _ = fs::remove_file(BUDGET);
+    pred.save();
     report(&moddir, "[Stopped] daemon berhenti", "");
 }
