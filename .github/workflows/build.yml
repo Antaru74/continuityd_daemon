@@ -66,8 +66,7 @@ jobs:
               uid=$(stat -c %u /proc/$pid 2>/dev/null) || continue
               a=$((uid % 100000))
               [ "$a" -ge 10000 ] && [ "$a" -lt 20000 ] || continue
-              p=$(tr '' '
-' < /proc/$pid/cmdline 2>/dev/null | head -n1)
+              p=$(tr '\0' '\n' < /proc/$pid/cmdline 2>/dev/null | head -n1)
               p=${p%%:*}
               [ -n "$p" ] && { echo "$p"; return; }
             done
@@ -88,7 +87,7 @@ jobs:
             dir=$(dirname "$base")
             echo prefetching > $ACT
             left=$max
-            for f in $(find "$dir/oat" -type f ( -name '*.odex' -o -name '*.vdex' -o -name '*.art' ) 2>/dev/null) "$base"; do
+            for f in $(find "$dir/oat" -type f \( -name '*.odex' -o -name '*.vdex' -o -name '*.art' \) 2>/dev/null) "$base"; do
               [ "$left" -gt 0 ] || break
               sz=$(( ($(stat -c %s "$f") + 1048575) / 1048576 ))
               n=$sz; [ "$n" -gt "$left" ] && n=$left
@@ -210,6 +209,9 @@ jobs:
           exit 0
           EOF
           echo '#MAGISK' > module/META-INF/com/google/android/updater-script
+
+          # cek sintaks semua skrip sebelum dikemas
+          for f in module/*.sh module/bin/antaru_agent.sh; do sh -n "$f"; done
 
           chmod 0755 module/*.sh module/bin/antaru_boost module/bin/antaru_agent.sh
 
