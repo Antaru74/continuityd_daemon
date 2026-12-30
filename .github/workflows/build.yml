@@ -215,8 +215,14 @@ jobs:
 
           chmod 0755 module/*.sh module/bin/antaru_boost module/bin/antaru_agent.sh
 
+      - name: Buat zip
+        run: |
+          cd module
+          zip -r9 ../antaru_boost.zip .
+          unzip -t ../antaru_boost.zip
+
       - uses: actions/upload-artifact@v7
         with:
-          name: antaru-boost-module
-          path: module/
+          path: antaru_boost.zip
+          archive: false
           if-no-files-found: error
